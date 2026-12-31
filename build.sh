@@ -1,159 +1,214 @@
-#!/bin/bash -e
+#!/bin/bash
+#
+# Builds OpenWrt for one device and puts the images in build/firmware.
+# README.md explains the settings and how to add a device.
 
-PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/usr/games:/usr/local/games
+set -euo pipefail
 
-while getopts ":c:r:d:p:" opt; do
-  case $opt in
-    c) config_out="$OPTARG"
-    ;;
-    r) repo_out="$OPTARG"
-    ;;
-    d) debug_out="$OPTARG"
-    ;;
-    p) pre_down="$OPTARG"
-    ;;
-    \?) echo "Invalid option -$OPTARG" >&2
+# A PATH with spaces, as WSL makes it from the Windows one, breaks the build.
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+
+ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+source "$ROOT/settings.sh"
+
+# Where our packages go in the OpenWrt tree.
+PACKAGES=package/xwingswrt
+
+usage() {
+    cat <<EOF
+Usage: ./build.sh -c <device> [options]
+
+  -c <device>     device to build for, see below
+  -r <source>     OpenWrt to build, as owner/repo:branch (default: $DEFAULT_SOURCE)
+  -p <directory>  start with the downloads of another OpenWrt tree, from its dl/
+  -d 1            build one thing at a time, to see where an error comes from
+  -h              show this help
+
+Devices:
+$(cd "$ROOT/config" && printf '  %s\n' */ | tr -d /)
+EOF
+}
+
+die() {
+    echo "build.sh: $*" >&2
     exit 1
-    ;;
-  esac
+}
 
-  case $OPTARG in
-    -*) echo "Option $opt needs a valid argument"
-    exit 1
-    ;;
-  esac
+# clone <owner/repo[:branch]> <directory>
+clone() {
+    local repo=${1%%:*} branch=
+    [[ $1 != *:* ]] || branch=${1#*:}
+    git clone --depth 1 ${branch:+--branch "$branch"} "https://github.com/$repo" "$2"
+}
+
+# The next three are for patch.sh of a device as well. They run in the OpenWrt
+# tree, and may find it already changed by an earlier build. When OpenWrt no
+# longer has what they change they stop the build, where sed and cp would leave
+# the firmware without the change.
+
+# add_package <owner/repo[:branch]>
+add_package() {
+    local repo=${1%%:*}
+    # LuCI names a package after its directory, so that has to be the one of the repository
+    local directory=$PACKAGES/${repo#*/}
+
+    # A device can have its own version of one in PACKAGE_REPOS
+    rm -rf "$directory"
+    clone "$1" "$directory"
+}
+
+# replace_text <file> <text> <new text>
+replace_text() {
+    local before after
+    before=$(<"$1")
+
+    # What an earlier build changed goes back first, so as not to change it twice
+    after=${before//"$3"/"$2"}
+    [[ $after == *"$2"* ]] || die "$1 in $SOURCE does not have: $2"
+    after=${after//"$2"/"$3"}
+    [ "$after" = "$before" ] || printf '%s\n' "$after" > "$1"
+}
+
+# replace_file <file> <new file>
+replace_file() {
+    [ -f "$1" ] || die "$SOURCE does not have $1"
+    cp --preserve=timestamps "$2" "$1"
+}
+
+# setting <name>: the value it has in .config
+setting() {
+    sed -n "s/^CONFIG_$1=\"\(.*\)\"$/\1/p" .config
+}
+
+DEVICE=
+SOURCE=$DEFAULT_SOURCE
+DOWNLOADS=
+DEBUG=
+
+while getopts c:r:p:d:h option; do
+    case $option in
+        c) DEVICE=$OPTARG ;;
+        r) SOURCE=$OPTARG ;;
+        p) DOWNLOADS=$(realpath "$OPTARG")/dl ;;
+        d) DEBUG=$OPTARG ;;
+        h) usage; exit ;;
+        *) usage >&2; exit 1 ;;
+    esac
 done
 
-CPU_COUNT=1
-KERNEL_CONFIG=$config_out
-PRE_DOWNLOAD=$pre_down
-CODE_WORKSPACE="$(pwd)"
-PRE_DOWNLOAD_PATH="${CODE_WORKSPACE}/${PRE_DOWNLOAD}"
-BUILD_WORKSPACE="${CODE_WORKSPACE}/build"
-CONFIG_FILE="${BUILD_WORKSPACE}/config/${KERNEL_CONFIG}/${KERNEL_CONFIG}"
+[ -n "$DEVICE" ] || { usage >&2; exit 1; }
+DEVICE_DIR=$ROOT/config/$DEVICE
+[ -f "$DEVICE_DIR/$DEVICE" ] || die "no device $DEVICE in config/, see ./build.sh -h"
+[ -z "$DOWNLOADS" ] || [ -d "$DOWNLOADS" ] || die "no directory $DOWNLOADS"
 
-source ${CODE_WORKSPACE}/settings.sh
+### The OpenWrt tree, one for each source
 
-if [ ! -z $repo_out ]; then
-    DEFAULT_SOURCE=$repo_out
+TREE=$ROOT/build/${SOURCE//[:\/]/-}
+if [ -d "$TREE" ]; then
+    echo "Using $TREE as it is, delete it to get the latest OpenWrt"
+else
+    clone "$SOURCE" "$TREE"
+fi
+cd "$TREE"
+
+if [ -n "$DOWNLOADS" ]; then
+    mkdir -p dl
+    cp -au "$DOWNLOADS/." dl/
 fi
 
-REPO_NAME="$(cut -d \: -f 1 <<< ${DEFAULT_SOURCE} | cut -d \/ -f 2)"
-REPO_USER="$(cut -d \: -f 1 <<< ${DEFAULT_SOURCE} | cut -d \/ -f 1)"
-REPO_URL="https://github.com/$(cut -d \: -f 1 <<< ${DEFAULT_SOURCE})"
-REPO_BRANCH=$(cut -d \: -f 2 <<< ${DEFAULT_SOURCE})
-OPENWRT_BASE="${BUILD_WORKSPACE}/${REPO_NAME}"
-BASE_FILES="${OPENWRT_BASE}/package/base-files/files"
-FEEDS_LUCI="${OPENWRT_BASE}/package/feeds/luci"
-FEEDS_PKG="${OPENWRT_BASE}/package/feeds/packages"
-BUILD_DATE="$(date +%Y%m%d)"
+### Packages: ours, those of the device, those of PACKAGE_REPOS
 
-fn_exists() { [ `type -t $1`"" == 'function' ]; }
+# The last build may have been for another device, so start over. OpenWrt's notes
+# on our packages go too: they keep it from installing the ones of the feeds.
+rm -rf "$PACKAGES" tmp/info/.packageinfo-xwingswrt_*
 
-if [ -z ${KERNEL_CONFIG} ]; then
-    echo "Error!!! Config [$KERNEL_CONFIG] not found, usage ./build.sh -c x86_64"
-    exit 1
-fi
-
-if [ ! -d ${BUILD_WORKSPACE}/config ]; then
-    mkdir -p ${BUILD_WORKSPACE}/config
-    cp -aRp ${CODE_WORKSPACE}/config/*  ${BUILD_WORKSPACE}/config
-    cat ${BUILD_WORKSPACE}/config/depends/general_config >> $CONFIG_FILE
-fi
-
-if [ ! -f ${CONFIG_FILE} ]; then
-    echo "Error!!! Config not found: ${CONFIG_FILE}"
-    exit 1
-fi
-
-for p in ${ADD_PACKAGES}; do
-    PACKAGE_CONFIG=$(cut -d \: -f 4 <<< ${p})
-    if [ ! -z ${PACKAGE_CONFIG} ]; then
-        if  ! grep -q "${PACKAGE_CONFIG}" "${CONFIG_FILE}" ; then
-            echo "CONFIG_${PACKAGE_CONFIG}" >> ${CONFIG_FILE}
-        fi
-    fi
+# These are copies because the path of a link's target would end up in the firmware.
+mkdir "$PACKAGES"
+cp -a "$ROOT/package" "$PACKAGES/local"
+[ ! -d "$DEVICE_DIR/package" ] || cp -a "$DEVICE_DIR/package" "$PACKAGES/device"
+for repo in "${PACKAGE_REPOS[@]}"; do
+    add_package "$repo"
 done
-unset p
 
-cd ${BUILD_WORKSPACE}
-if [ ! -d ${OPENWRT_BASE} ]; then
-    git clone -b ${REPO_BRANCH} --single-branch --depth 1 ${REPO_URL}.git ${REPO_NAME}
-fi
+# Ours with PKG_TAG:=latest get the tag of their latest release.
+for makefile in "$PACKAGES"/local/*/Makefile; do
+    grep -q '^PKG_TAG:=latest$' "$makefile" || continue
+    package=$(basename "$(dirname "$makefile")")
+    # Redirects to .../releases/tag/<tag>
+    url=$(curl -fsSL --retry 3 -o /dev/null -w '%{url_effective}' "https://github.com/xwings/$package/releases/latest") || url=
+    [[ $url == */tag/* ]] || die "cannot find the latest release of $package on GitHub"
+    echo "Using $package ${url##*/}"
+    sed -i "s|^PKG_TAG:=latest$|PKG_TAG:=${url##*/}|" "$makefile"
+    # Download it again, as a release can change without a new tag
+    rm -f "dl/$package"-*
+done
 
-if [ ! -z ${PRE_DOWNLOAD} ] && [ -d ${PRE_DOWNLOAD_PATH}/dl ]; then
-    cd ${BUILD_WORKSPACE}
-    cp -aRp ${PRE_DOWNLOAD_PATH}/dl ${OPENWRT_BASE}/dl
-fi
+### Changes to OpenWrt
 
-if [ -f ${BUILD_WORKSPACE}/config/${KERNEL_CONFIG}/patch.sh ]; then
-    source ${BUILD_WORKSPACE}/config/${KERNEL_CONFIG}/patch.sh
-    cd ${OPENWRT_BASE}
+replace_text package/base-files/files/etc/passwd /bin/ash /bin/bash
+
+if [ -f "$DEVICE_DIR/patch.sh" ]; then
+    source "$DEVICE_DIR/patch.sh"
     EnablePatch
-fi  
-
-cd ${OPENWRT_BASE}
-./scripts/feeds update -a
-./scripts/feeds install -a -p ipv6
-./scripts/feeds install -a
-
-cp ${CODE_WORKSPACE}/config/depends/banner ${BASE_FILES}/etc
-sed -i "s?/bin/login?/usr/libexec/login.sh?g" ${FEEDS_PKG}/ttyd/files/ttyd.config
-sed -i -- 's:/bin/ash:'/bin/bash':g' ${BASE_FILES}/etc/passwd
-cp ${CONFIG_FILE} ${OPENWRT_BASE}/.config
-make defconfig
-rm -rf .config
-rm -rf ${FEEDS_LUCI}/luci-theme-argon* 2>&1 || true
-cp ${CONFIG_FILE} ${OPENWRT_BASE}/.config
-
-for p in $ADD_PACKAGES; do
-    PACKAGE_SOURCE=$p
-    PACKAGE_NAME="$(cut -d \: -f 1 <<< ${PACKAGE_SOURCE} | cut -d \/ -f 2)"
-    PACKAGE_URL="https://github.com/$(cut -d \: -f 1 <<< ${PACKAGE_SOURCE})"
-    PACKAGE_BRANCH=$(cut -d \: -f 2 <<< ${PACKAGE_SOURCE})
-    PACKAGE_LOCATION=$(cut -d \: -f 3 <<< ${PACKAGE_SOURCE})
-    PACKAGE_ADDON=$(cut -d \: -f 5 <<< ${PACKAGE_SOURCE})
-
-    if [ ! -z $PACKAGE_NAME ]; then
-        git clone -b ${PACKAGE_BRANCH} --single-branch --depth 1 ${PACKAGE_URL} ${OPENWRT_BASE}/package/${PACKAGE_LOCATION}/${PACKAGE_NAME}
-    fi
-    
-    if fn_exists $PACKAGE_ADDON; then
-        ${PACKAGE_ADDON}
-    fi
-done
-unset p
-
-./scripts/feeds install -a
-make defconfig
-make download -j$CPU_COUNT
-
-cd ${OPENWRT_BASE}
-
-if grep -q "llvm.download-ci-llvm=true" package/feeds/packages/rust/Makefile; then
-    sed -i 's/llvm.download-ci-llvm=true/llvm.download-ci-llvm=false/g' package/feeds/packages/rust/Makefile
 fi
 
-if [ "$debug_out" == 1 ]; then
+# OpenWrt copies this directory into the firmware.
+rm -rf files
+cp -R "$ROOT/files" files
+[ ! -d "$DEVICE_DIR/files" ] || cp -R "$DEVICE_DIR/files/." files
+
+### Packages of the feeds
+
+# Those that we have as well are not installed. Any that an earlier build did
+# install would be used instead of ours, so remove them all first.
+./scripts/feeds update -a
+./scripts/feeds uninstall -a > /dev/null
+./scripts/feeds install -a
+
+### Configuration
+
+cat "$ROOT/config/common" "$DEVICE_DIR/$DEVICE" > .config
+make defconfig
+
+# OpenWrt drops what it does not know or cannot build without a word. When that
+# is the device itself, it goes on to build for some other device.
+dropped=$(grep -h '^CONFIG_.*=[^n]' "$ROOT/config/common" "$DEVICE_DIR/$DEVICE" | sort -u | grep -vxFf .config || true)
+lost=$(grep '^CONFIG_TARGET_.*_DEVICE_' <<< "$dropped" || true)
+[ -z "$lost" ] || die "$SOURCE does not have the device: $lost"
+
+report_dropped() {
+    [ -z "$dropped" ] || echo "In config/, but not possible with $SOURCE on $DEVICE:" \
+        "$(sed 's/^CONFIG_//; s/=.*//' <<< "$dropped" | xargs)"
+}
+report_dropped
+
+### Build
+
+make download -j"$CPU_COUNT"
+if [ "$DEBUG" = 1 ]; then
     make -j1 V=sc
 else
-    make -j$CPU_COUNT V=s
+    make -j"$CPU_COUNT" V=s
 fi
 
-if [ ! -d ${BUILD_WORKSPACE}/firmware ]; then
-    mkdir -p ${BUILD_WORKSPACE}/firmware
-fi
+### Images
 
-cd ${OPENWRT_BASE}/bin/targets
-BIN_ARCH="$(find . | grep sha256sum | awk -F \/ '{print $2}')"
-BIN_MODEL="$(find . | grep sha256sum | awk -F \/ '{print $3}')"
+board=$(setting TARGET_BOARD)
+subtarget=$(setting TARGET_SUBTARGET)
+profile=$(setting TARGET_PROFILE)
+name=$board-$subtarget-${profile#DEVICE_}
 
-for e in ${TARGET_FIRMWARE_END}; do
-    TARGET_FIRMWARE="$(ls ${OPENWRT_BASE}/bin/targets/$BIN_ARCH/$BIN_MODEL/openwrt-$BIN_ARCH-$BIN_MODEL*${e} 2>&1 || true)"
-    if [ ! -z "$TARGET_FIRMWARE" ] && [ -f "$TARGET_FIRMWARE" ]; then
-        echo "Found $TARGET_FIRMWARE"
-        SHA256_END="$(sha256sum ${TARGET_FIRMWARE} | awk '{print $1}' | cut -c1-5)"
-        cp ${TARGET_FIRMWARE} ${BUILD_WORKSPACE}/firmware/xwingswrt-$KERNEL_CONFIG-$BUILD_DATE-Full-$SHA256_END-${e}
-    fi  
+mkdir -p "$ROOT/build/firmware"
+found=
+for ending in "${FIRMWARE_IMAGES[@]}"; do
+    for image in "bin/targets/$board/$subtarget"/*-"$name-$ending"; do
+        # Neither a pattern without a match nor an image of an earlier build
+        [ "$image" -nt .config ] || continue
+        sum=$(sha256sum "$image")
+        found=$ROOT/build/firmware/xwingswrt-$DEVICE-$(date +%Y%m%d)-Full-${sum:0:5}-$ending
+        cp "$image" "$found"
+        echo "Firmware: $found"
+    done
 done
-unset e 
+[ -n "$found" ] || die "no image of $name in $TREE/bin/targets is in FIRMWARE_IMAGES"
+report_dropped

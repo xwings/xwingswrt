@@ -1,31 +1,39 @@
 EnablePatch() {
-# preparing files
-    cp ../config/airpi-ap3000e/dts/*  ${OPENWRT_BASE}/target/linux/mediatek/dts/
-    cp -aR ../config/airpi-ap3000e/Airpi-gpio-fan ${OPENWRT_BASE}/package/kernel/
-    cp -aR ../config/airpi-ap3000e/luci-app-Airpifanctrl ${OPENWRT_BASE}/package/other/     
-    git clone https://github.com/4IceG/luci-app-sms-tool.git && mv luci-app-sms-tool/luci-app-sms-tool ${OPENWRT_BASE}/package/other/luci-app-sms-tool && rm -rf luci-app-sms-tool
-    echo "" >> ${OPENWRT_BASE}/target/linux/mediatek/image/filogic.mk
-    echo "
-define Device/airpi-ap3000e
-    DEVICE_VENDOR := Airpi
-    DEVICE_MODEL := Airpi-AP3000E
-    DEVICE_DTS := mt7981b-airpi-ap3000e
-    DEVICE_DTS_DIR := ../dts
-    DEVICE_PACKAGES := kmod-mt7915e kmod-mt7981-firmware mt7981-wo-firmware kmod-usb3 f2fsck mkf2fs
-    UBINIZE_OPTS := -E 5
-    BLOCKSIZE := 128k
-    PAGESIZE := 2048
-    KERNEL_IN_UBI := 1
-    IMAGE/sysupgrade.bin := sysupgrade-tar | append-metadata
-endef
-TARGET_DEVICES += airpi-ap3000e
-    " >>  ${OPENWRT_BASE}/target/linux/mediatek/image/filogic.mk
-    sed -i '/glinet,gl-mt6000)/i \\tairpi,ap3000e)\n\t\tlan_mac=$(macaddr_generate_from_mmc_cid mmcblk0)\n\t\twan_mac=$(macaddr_add "$lan_mac" 1)\n\t\t;;'  ${OPENWRT_BASE}/target/linux/mediatek/filogic/base-files/etc/board.d/02_network
-    sed -i '/glinet,gl-mt3000/i \\tairpi,ap3000e|\\'  ${OPENWRT_BASE}/target/linux/mediatek/filogic/base-files/etc/board.d/02_network
-    sed -i '/glinet,gl-mt6000|\\/i \\tairpi,ap3000e|\\'  ${OPENWRT_BASE}/target/linux/mediatek/filogic/base-files/lib/upgrade/platform.sh
-    sed -i '/glinet,gl-mt6000|\\/i \\tairpi,ap3000e)\n\t\taddr=$(macaddr_generate_from_mmc_cid mmcblk0)\n\t\t[ "$PHYNBR" = "0" ] && macaddr_add $addr 2 > /sys${DEVPATH}/macaddress\n\t\t[ "$PHYNBR" = "1" ] && macaddr_add $addr 3 > /sys${DEVPATH}/macaddress\n\t\t;;' ${OPENWRT_BASE}/target/linux/mediatek/filogic/base-files/etc/hotplug.d/ieee80211/11_fix_wifi_mac
-    sed -i '/mt7981-wo-firmware\/install/a \\tcp $(BUILD_DIR)/../../../config/airpi-ap3000e/firmware/mt7981_eeprom_mt7976_dbdc.bin $(PKG_BUILD_DIR)/mediatek\/mt7981_eeprom_mt7976_dbdc.bin' ${OPENWRT_BASE}/package/firmware/linux-firmware/mediatek.mk
-    cp -aR ../config/airpi-ap3000e/Airpi-gpio-fan ${OPENWRT_BASE}/package/kernel/
-    cp -aR ../config/airpi-ap3000e/luci-app-Airpifanctrl ${OPENWRT_BASE}/package/other/    
-    sed -i '/mt7981_wo.bin/a \\t\t$(PKG_BUILD_DIR)/mediatek/mt7981_eeprom_mt7976_dbdc.bin \\' ${OPENWRT_BASE}/package/firmware/linux-firmware/mediatek.mk
+    local image=target/linux/mediatek/image
+    local base_files=target/linux/mediatek/filogic/base-files
+
+    add_package 4IceG/luci-app-sms-tool
+
+    # The board, which OpenWrt does not have
+    cp -p "$DEVICE_DIR"/dts/*.dts target/linux/mediatek/dts/
+    cp -p "$DEVICE_DIR/airpi-ap3000e.mk" "$image/"
+    grep -q airpi-ap3000e.mk "$image/filogic.mk" ||
+        printf '\ninclude ./airpi-ap3000e.mk\n' >> "$image/filogic.mk"
+
+    # Same ports as the GL-MT3000, same upgrade as the GL-MT6000
+    replace_text "$base_files/etc/board.d/02_network" \
+        $'\tglinet,gl-mt3000|' \
+        $'\tairpi,ap3000e|\\\n\tglinet,gl-mt3000|'
+    replace_text "$base_files/lib/upgrade/platform.sh" \
+        $'\tglinet,gl-mt6000|' \
+        $'\tairpi,ap3000e|\\\n\tglinet,gl-mt6000|'
+
+    # Four addresses made from the serial number of the eMMC: LAN, WAN and the two radios
+    replace_text "$base_files/etc/board.d/02_network" \
+        $'\tlocal label_mac=""\n\n\tcase $board in' \
+        '	local label_mac=""
+
+	case $board in
+	airpi,ap3000e)
+		lan_mac=$(macaddr_generate_from_mmc_cid mmcblk0)
+		wan_mac=$(macaddr_add "$lan_mac" 1)
+		;;'
+    replace_text "$base_files/etc/hotplug.d/ieee80211/11_fix_wifi_mac" \
+        $'\tglinet,gl-mt6000|' \
+        '	airpi,ap3000e)
+		addr=$(macaddr_generate_from_mmc_cid mmcblk0)
+		[ "$PHYNBR" = "0" ] && macaddr_add $addr 2 > /sys${DEVPATH}/macaddress
+		[ "$PHYNBR" = "1" ] && macaddr_add $addr 3 > /sys${DEVPATH}/macaddress
+		;;
+	glinet,gl-mt6000|'
 }

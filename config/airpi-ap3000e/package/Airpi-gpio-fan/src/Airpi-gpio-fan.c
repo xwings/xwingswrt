@@ -3,6 +3,7 @@
 #include <linux/gpio.h>
 #include <linux/hrtimer.h>
 #include <linux/ktime.h>
+#include <linux/version.h>
 //BY Manper 20250619
 #define GPIO_FAN 540
 #define MAX_DUTY_CYCLE 255
@@ -59,8 +60,12 @@ static int __init gpio_pwm_fan_init(void) {
     // Initialize high-resolution timer
     ktime_period = ktime_set(0, PWM_PERIOD_NS);
 
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 13, 0)
+    hrtimer_setup(&pwm_timer, pwm_timer_callback, CLOCK_MONOTONIC, HRTIMER_MODE_REL);
+#else
     hrtimer_init(&pwm_timer, CLOCK_MONOTONIC, HRTIMER_MODE_REL);
     pwm_timer.function = pwm_timer_callback;
+#endif
     hrtimer_start(&pwm_timer, ktime_period, HRTIMER_MODE_REL);
 
     // Create sysfs entry
